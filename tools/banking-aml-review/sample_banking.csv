@@ -1,0 +1,5 @@
+user,roles,days_since_login,customer,amount,second_approval,alert_closed_by
+banker.one,create_customer|approve_transfer,3,CUST-100,9500,false,banker.one
+banker.one,create_customer|approve_transfer,3,CUST-100,9600,false,
+admin.old,change_limit|approve_transfer,180,CUST-200,25000,false,
+aml.analyst,clear_alert,1,CUST-300,12000,true,aml.analyst
