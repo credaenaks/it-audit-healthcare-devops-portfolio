@@ -1,0 +1,25 @@
+Control Failure Fixer: 6 fix plans (synthetic data)
+- [Critical] C-001 Dormant privileged access on Epic | owner=IT Audit due=2026-12-08 overdue=True escalate=leadership state=in_progress
+  risk: Unauthorized access to patient or financial systems
+  solution: Expire or remove the account; Review why expiry did not trigger; Check for similar accounts
+  evidence: Before and after access export, approval to remove | retest: Rerun access review; confirm zero dormant privileged accounts
+- [Critical] C-006 Terminated user still active on Epic | owner=IT Audit due=2027-01-02 overdue=False escalate=leadership state=open
+  risk: Former worker retains access to sensitive systems
+  solution: Disable account immediately; Review activity after termination date; Fix the leaver feed or checklist
+  evidence: Leaver list, disable timestamps, activity review | retest: Sample recent leavers; confirm access removed on time
+- [High] C-002 Unapproved change on AWS | owner=DevOps due=2027-01-09 overdue=False escalate=owner state=open
+  risk: Untested change reaches production and breaks care or reporting
+  solution: Require approval gate in pipeline; Link change record to deployment; Review the unapproved release for impact
+  evidence: Pipeline approval log, change record | retest: Run release gate on next deployments; confirm approval retained
+- [High] C-003 Interface break on Cerner | owner=Healthcare IT due=2027-01-19 overdue=False escalate=leadership state=evidence_submitted
+  risk: Orders or results are lost between systems
+  solution: Reconcile sent versus received counts; Replay or correct failed messages; Automate daily reconciliation with alerts
+  evidence: Reconciliation report, replay log | retest: Reconcile seven days with zero unexplained breaks
+- [Medium] C-005 Access review evidence missing on Epic | owner=IT Audit due=2026-12-31 overdue=False escalate=owner state=independent_retest
+  risk: Audit cannot conclude the control operated
+  solution: Recreate evidence from source system; Automate evidence capture; Assign evidence owner
+  evidence: Evidence pack with source, date and reviewer | retest: Sample the next period; confirm evidence complete and dated
+- [Medium] C-004 Build and approve in one user on Cerner | owner=Healthcare IT due=2027-02-13 overdue=False escalate=owner state=open
+  risk: Fraud or error with no independent check
+  solution: Split conflicting duties; Assign a second approver; Review past activity by the conflicted user
+  evidence: Updated role matrix, sample approval evidence | retest: Retest duties report; sample approvals for independent approver
