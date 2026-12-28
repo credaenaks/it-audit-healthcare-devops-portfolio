@@ -1,0 +1,6 @@
+user,system,roles,days_since_login,privileged
+nurse.float01,Epic,order|document,5,false
+agency.temp07,Epic,order|bill,120,false
+ehr.admin,Cerner,build_ehr|approve_ehr,45,true
+dev.kim,GitHub,merge,1,false
+ops.bot,AWS IAM,deploy,200,true
