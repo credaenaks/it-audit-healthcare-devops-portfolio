@@ -1,0 +1,5 @@
+user,roles,days_since_login,vendor,amount,invoice
+ap.specialist,create_vendor|pay_vendor,4,MedSupply,1200,INV-100
+ap.specialist,create_vendor|pay_vendor,4,MedSupply,1200,INV-100
+support.lead,issue_refund|approve_refund,2,,, 
+former.admin,post_transaction|reconcile,180,,,
