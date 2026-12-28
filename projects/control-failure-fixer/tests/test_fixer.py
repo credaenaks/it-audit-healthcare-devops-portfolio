@@ -113,3 +113,67 @@ class TestFixer(unittest.TestCase):
                              retest_date="2026-12-28")], AS_OF)
 
 if __name__ == "__main__": unittest.main()
+
+from main import aging_bucket, dashboard_summary, load_history, record_history, render_dashboard
+
+class TestReviewGaps(unittest.TestCase):
+    def test_duplicate_finding_id_rejected(self):
+        with self.assertRaises(ValidationError) as ctx:
+            build_plans([row(), row()], AS_OF)
+        self.assertEqual((ctx.exception.row, ctx.exception.field), (3, "finding_id"))
+        self.assertIn("first seen on row 2", str(ctx.exception))
+    def test_duplicate_id_case_and_whitespace(self):
+        with self.assertRaises(ValidationError):
+            build_plans([row(finding_id="T-1"), row(finding_id=" t-1 ")], AS_OF)
+    def test_duplicate_id_rejected_even_if_pass(self):
+        with self.assertRaises(ValidationError):
+            build_plans([row(status="Pass"), row()], AS_OF)
+    def test_aging_buckets(self):
+        self.assertEqual([aging_bucket(d) for d in (0,7,8,30,31,60,61,90,91)],
+            ["0-7 days","0-7 days","8-30 days","8-30 days","31-60 days","31-60 days","61-90 days","61-90 days","over 90 days"])
+    def test_plan_age_and_evidence_status(self):
+        plan = build_plans([row(detected_date="2026-11-28")], AS_OF)[0]
+        self.assertEqual((plan["age_days"], plan["evidence_status"]), (30, "missing"))
+        plan = build_plans([row(evidence_reference="pack-1")], AS_OF)[0]
+        self.assertEqual(plan["evidence_status"], "submitted")
+    def test_dashboard_summary_counts(self):
+        plans = build_plans(load_rows(SAMPLE), AS_OF)
+        d = dashboard_summary(plans, AS_OF)
+        self.assertEqual(d["open_findings"], 6)
+        self.assertEqual(d["overdue"], sum(1 for p in plans if p["overdue"]))
+        self.assertEqual(d["evidence_submitted"] + d["evidence_missing"], 6)
+        self.assertEqual(sum(d["by_aging_bucket"].values()), 6)
+        self.assertEqual(sum(d["by_severity"].values()), 6)
+    def test_dashboard_empty(self):
+        d = dashboard_summary([], AS_OF)
+        self.assertEqual((d["open_findings"], d["oldest_open"], d["max_age_days"]), (0, None, 0))
+    def test_history_record_and_load_roundtrip(self):
+        plans = build_plans(load_rows(SAMPLE), AS_OF)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "history.jsonl"
+            record_history(path, plans, AS_OF)
+            record_history(path, plans[:2], AS_OF)
+            history = load_history(path)
+            self.assertEqual([h["open_findings"] for h in history], [6, 2])
+            self.assertIn("trend: [6, 2]", render_dashboard(plans[:2], AS_OF, history))
+    def test_history_missing_file_and_bad_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(load_history(Path(td) / "none.jsonl"), [])
+            bad = Path(td) / "bad.jsonl"; bad.write_text("not json\n")
+            with self.assertRaises(ValidationError):
+                load_history(bad)
+    def test_cli_dashboard_and_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            hist = str(Path(td) / "h.jsonl")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main([str(SAMPLE), "--dashboard", "--record-history", hist]), 0)
+            self.assertIn("Remediation dashboard", out.getvalue())
+            self.assertIn("History snapshots recorded: 1", out.getvalue())
+            self.assertEqual(len(load_history(hist)), 1)
+    def test_cli_dashboard_json_payload(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main([str(SAMPLE), "--dashboard", "--json"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["dashboard"]["open_findings"], len(payload["plans"]))
