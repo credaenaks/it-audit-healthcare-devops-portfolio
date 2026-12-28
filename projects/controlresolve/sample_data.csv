@@ -1,0 +1,8 @@
+finding_id,issue_type,issue,system,severity,owner,status,detected_date,repeat_count,lifecycle_status,evidence_reference,retest_reviewer,retest_date,retest_outcome
+C-001,dormant_privileged_access,Dormant privileged access,Epic,Critical,Identity and Access Management,Fail,2026-12-01,1,in_progress,,,,
+C-002,unapproved_change,Unapproved change,AWS,High,DevOps,Fail,2026-12-10,0,open,,,,
+C-003,interface_reconciliation_break,Interface break,Cerner,High,Healthcare IT,Fail,2026-12-20,2,evidence_submitted,reconciliation-2026-12-27,,,
+C-004,segregation_of_duties_conflict,Build and approve in one user,Cerner,Medium,Healthcare IT,Fail,2026-12-15,0,open,,,,
+C-005,missing_evidence,Access review evidence missing,Epic,Medium,Control Owner,Fail,2026-11-01,0,independent_retest,evidence-pack-2026-12,Independent Reviewer,,
+C-006,terminated_user_access,Terminated user still active,Epic,Critical,Identity and Access Management,Fail,2026-12-26,0,open,,,,
+C-007,failed_release_gate,Release gate bypassed,Kubernetes,High,DevOps,Pass,2026-12-01,0,closed,gate-report-2026-12,Independent Reviewer,2026-12-05,pass
