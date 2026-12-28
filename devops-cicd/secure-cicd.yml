@@ -1,0 +1,21 @@
+# Secure CI/CD example — controls built in, evidence captured per release
+name: secure-release
+on: [pull_request]
+jobs:
+  build-scan-approve-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t app:${{ github.sha }} .
+      - name: Vulnerability scan (block on critical)
+        run: echo "scan app:${{ github.sha }} --fail-on critical"
+      - name: Terraform plan (reviewed change evidence)
+        run: echo "terraform plan -out=tfplan"
+      - name: Approval gate
+        environment: production   # required reviewer = segregation of duties
+        run: echo "approved change record attached"
+      - name: Deploy to Kubernetes (EKS) with rollback ready
+        run: echo "kubectl rollout status deployment/app"
+      - name: Audit evidence
+        run: echo "release ${{ github.sha }} logged with scan + approval + deploy result"
