@@ -7,7 +7,8 @@ with control objective, risk, solution steps, owner, due date, evidence and
 retest procedure. Repeat and overdue failures escalate.
 Standard library only. Synthetic data only.
 """
-import argparse, csv, json, sys
+import argparse, csv, json, os, sys
+from collections import Counter
 from datetime import date, timedelta
 
 SLA_DAYS = {"Critical": 7, "High": 30, "Medium": 60, "Low": 90}
@@ -208,8 +209,14 @@ def load_rows(path):
 def build_plans(rows, as_of, sla_days=None):
     policy = _validate_sla(sla_days)
     plans = []
+    seen_ids = {}
     for row_number, raw in enumerate(rows, start=2):
         r = _normalize_row(raw, row_number)
+        key = r["finding_id"].casefold()
+        if key in seen_ids:
+            raise ValidationError(row_number, "finding_id",
+                f"duplicate finding_id {r['finding_id']!r}; first seen on row {seen_ids[key]}")
+        seen_ids[key] = row_number
         if r["status"] in ("pass", "closed") or r["lifecycle_status"] == "closed":
             continue
         objective, risk, steps, retest, evidence = RULES[r["issue_type"]]
@@ -229,9 +236,77 @@ def build_plans(rows, as_of, sla_days=None):
           "remediation_status": r["lifecycle_status"],
           "retest_status": r["retest_outcome"] or ("in_progress" if r["lifecycle_status"] == "independent_retest" else "not_started"),
           "retest_reviewer": r["retest_reviewer"], "retest_date": r["retest_date"],
-          "retest_outcome": r["retest_outcome"]})
+          "retest_outcome": r["retest_outcome"],
+          "age_days": max(0, (as_of - detected).days),
+          "aging_bucket": aging_bucket(max(0, (as_of - detected).days)),
+          "evidence_status": "submitted" if r["evidence_reference"] else "missing"})
     order = {name: i for i, name in enumerate(SEVERITIES)}
     return sorted(plans, key=lambda p: (order[p["severity"]], p["due_date"]))
+
+def aging_bucket(age_days):
+    if age_days <= 7: return "0-7 days"
+    if age_days <= 30: return "8-30 days"
+    if age_days <= 60: return "31-60 days"
+    if age_days <= 90: return "61-90 days"
+    return "over 90 days"
+
+def dashboard_summary(plans, as_of=None):
+    """Aging, evidence, retest and overdue view over open fix plans."""
+    return {
+        "as_of": as_of.isoformat() if as_of else None,
+        "open_findings": len(plans),
+        "overdue": sum(1 for p in plans if p["overdue"]),
+        "due_today": sum(1 for p in plans if p["due_today"]),
+        "escalated_to_leadership": sum(1 for p in plans if p["escalation"] == "leadership"),
+        "by_severity": dict(Counter(p["severity"] for p in plans)),
+        "by_lifecycle": dict(Counter(p["lifecycle_status"] for p in plans)),
+        "by_aging_bucket": dict(Counter(p["aging_bucket"] for p in plans)),
+        "evidence_submitted": sum(1 for p in plans if p["evidence_status"] == "submitted"),
+        "evidence_missing": sum(1 for p in plans if p["evidence_status"] == "missing"),
+        "retest_in_progress": sum(1 for p in plans if p["retest_status"] == "in_progress"),
+        "retest_failed_reopened": sum(1 for p in plans if p["lifecycle_status"] == "reopened"),
+        "oldest_open": max(plans, key=lambda p: p["age_days"])["finding_id"] if plans else None,
+        "max_age_days": max((p["age_days"] for p in plans), default=0),
+    }
+
+def record_history(path, plans, as_of):
+    """Append one dashboard snapshot as JSON Lines; returns the snapshot."""
+    snapshot = dashboard_summary(plans, as_of)
+    snapshot["finding_ids"] = [p["finding_id"] for p in plans]
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(snapshot, sort_keys=True) + "\n")
+    return snapshot
+
+def load_history(path):
+    if not os.path.exists(path):
+        return []
+    snapshots = []
+    with open(path, encoding="utf-8") as f:
+        for line_number, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                snapshots.append(json.loads(line))
+            except json.JSONDecodeError:
+                raise ValidationError(line_number, "history", "invalid JSON in history file") from None
+    return snapshots
+
+def render_dashboard(plans, as_of=None, history=None):
+    d = dashboard_summary(plans, as_of)
+    lines = [f"Remediation dashboard (synthetic data) as of {d['as_of'] or 'review date'}",
+             f"Open findings: {d['open_findings']} | overdue: {d['overdue']} | due today: {d['due_today']} | "
+             f"escalated to leadership: {d['escalated_to_leadership']}",
+             f"Severity: {d['by_severity']}",
+             f"Lifecycle: {d['by_lifecycle']}",
+             f"Aging: {d['by_aging_bucket']} | oldest: {d['oldest_open']} at {d['max_age_days']} days",
+             f"Evidence submitted: {d['evidence_submitted']} | evidence missing: {d['evidence_missing']}",
+             f"Retest in progress: {d['retest_in_progress']} | reopened after failed retest: {d['retest_failed_reopened']}"]
+    if history:
+        lines.append(f"History snapshots recorded: {len(history)} | "
+                     f"open findings trend: {[h.get('open_findings') for h in history]} | "
+                     f"overdue trend: {[h.get('overdue') for h in history]}")
+    return "\n".join(lines)
 
 def render(plans):
     lines = [f"Control Failure Fixer: {len(plans)} fix plans (synthetic data)"]
@@ -248,6 +323,9 @@ def main(argv=None):
     p.add_argument("csv_path", nargs="?", default="sample_data.csv")
     p.add_argument("--as-of", default="2026-12-28", help="review date, YYYY-MM-DD")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--dashboard", action="store_true", help="print aging, evidence, retest and overdue dashboard")
+    p.add_argument("--record-history", metavar="PATH",
+                   help="append a dashboard snapshot to a JSON Lines history file and show the trend")
     p.add_argument("--sla", action="append", default=[], metavar="SEVERITY=DAYS",
                    help="override an illustrative SLA, for example --sla Critical=5")
     a = p.parse_args(argv)
@@ -269,7 +347,23 @@ def main(argv=None):
     except FileNotFoundError:
         print(f"Error: file not found: {a.csv_path}", file=sys.stderr)
         return 2
-    print(json.dumps(plans, indent=2) if a.json else render(plans))
+    history = []
+    if a.record_history:
+        try:
+            record_history(a.record_history, plans, as_of)
+            history = load_history(a.record_history)
+        except (OSError, ValidationError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    if a.json:
+        payload = {"dashboard": dashboard_summary(plans, as_of), "plans": plans} if (a.dashboard or a.record_history) else plans
+        print(json.dumps(payload, indent=2))
+    elif a.dashboard or a.record_history:
+        print(render_dashboard(plans, as_of, history))
+        print()
+        print(render(plans))
+    else:
+        print(render(plans))
     return 0
 
 if __name__ == "__main__":

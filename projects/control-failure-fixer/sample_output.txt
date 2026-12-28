@@ -1,3 +1,11 @@
+Remediation dashboard (synthetic data) as of 2026-12-28
+Open findings: 6 | overdue: 1 | due today: 0 | escalated to leadership: 3
+Severity: {'Critical': 2, 'High': 2, 'Medium': 2}
+Lifecycle: {'in_progress': 1, 'open': 3, 'evidence_submitted': 1, 'independent_retest': 1}
+Aging: {'8-30 days': 4, '0-7 days': 1, '31-60 days': 1} | oldest: C-005 at 57 days
+Evidence submitted: 2 | evidence missing: 4
+Retest in progress: 1 | reopened after failed retest: 0
+
 Control Failure Fixer: 6 fix plans (synthetic data)
 - [Critical] C-001 Dormant privileged access on Epic | owner=IT Audit due=2026-12-08 overdue=True escalate=leadership state=in_progress
   risk: Unauthorized access to patient or financial systems

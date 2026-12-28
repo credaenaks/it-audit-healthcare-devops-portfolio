@@ -45,3 +45,16 @@ See `sample_output.txt` and `architecture.md`.
 Independent demonstration only, not a production audit platform and not deployed in an employer environment. Rules, owners, SLAs and escalation must be tailored to organization policy before real use. Remediation recommendations require human review. No patient, client, credential or employer data. Synthetic data only.
 
 Keep It Alive, Keep It Secure. Development builds it. Operations keeps it alive and secure. Audit proves it.
+
+## Dashboard and persistent history
+
+python3 main.py sample_data.csv --as-of 2026-12-28 --dashboard
+
+Shows open findings, overdue, due today, leadership escalation, severity,
+lifecycle, aging buckets, evidence submitted or missing, and retest state.
+
+python3 main.py sample_data.csv --record-history history.jsonl
+
+Appends one dashboard snapshot to a JSON Lines history file and prints the
+open and overdue trend. Duplicate finding_id values are rejected.
+See REVIEW_AND_CORRECTIONS.md for the review findings and corrections.
