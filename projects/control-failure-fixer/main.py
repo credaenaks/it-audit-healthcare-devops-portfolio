@@ -9,7 +9,7 @@ Standard library only. Synthetic data only.
 """
 import argparse, csv, json, os, sys
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 SLA_DAYS = {"Critical": 7, "High": 30, "Medium": 60, "Low": 90}
 RULES = {
@@ -63,11 +63,11 @@ LIFECYCLE_STATES = ("open","in_progress","evidence_submitted","independent_retes
 INPUT_STATUSES = {"fail","open","pass","closed","reopened"}
 DEFAULT_OWNERS = {
  "dormant_privileged_access":"Identity and Access Management",
- "segregation_of_duties_conflict":"IT Audit",
+ "segregation_of_duties_conflict":"Application Owner",
  "unapproved_change":"Change Management",
  "missing_evidence":"Control Owner",
  "failed_release_gate":"DevOps",
- "stale_remediation":"IT Audit",
+ "stale_remediation":"Business Process Owner",
  "interface_reconciliation_break":"Healthcare IT Integration",
  "terminated_user_access":"Identity and Access Management",
 }
@@ -102,6 +102,8 @@ def _parse_date(value, row, field):
 def _normalize_row(raw, row_number):
     if raw is None:
         raise ValidationError(row_number, "row", "empty row")
+    if None in raw or any(isinstance(v, list) for v in raw.values()):
+        raise ValidationError(row_number, "row", "more fields than the header row defines")
     row = {_clean(k): _clean(v) for k, v in raw.items() if _clean(k)}
     for column in REQUIRED_COLUMNS:
         if column not in row:
@@ -125,41 +127,132 @@ def _normalize_row(raw, row_number):
     if repeat < 0:
         raise ValidationError(row_number, "repeat_count", "must not be negative")
     row["repeat_count"] = repeat
-    lifecycle = _clean(row.get("lifecycle_status")).lower().replace(" ", "_").replace("-", "_")
+    # "status" is the original control test result. It is separate from the
+    # remediation lifecycle: a Pass or Closed control test status never closes
+    # a finding by itself. Only a validated closure (evidence, independent
+    # reviewer, retest date, passing retest) removes a finding from open plans.
+    explicit_lifecycle = _clean(row.get("lifecycle_status")).lower().replace(" ", "_").replace("-", "_")
+    lifecycle = explicit_lifecycle
     if lifecycle and lifecycle not in LIFECYCLE_STATES:
         raise ValidationError(row_number, "lifecycle_status", f"unknown lifecycle_status {lifecycle!r}; allowed: {', '.join(LIFECYCLE_STATES)}")
     outcome = _clean(row.get("retest_outcome")).lower()
     if outcome and outcome not in ("pass", "fail"):
         raise ValidationError(row_number, "retest_outcome", "allowed values are pass or fail")
     retest_date = _clean(row.get("retest_date"))
+    detected = _parse_date(row["detected_date"], row_number, "detected_date")
     if retest_date:
-        _parse_date(retest_date, row_number, "retest_date")
+        parsed_retest = _parse_date(retest_date, row_number, "retest_date")
+        if parsed_retest < detected:
+            raise ValidationError(row_number, "retest_date", "retest date must not be before detected_date")
     reviewer = _clean(row.get("retest_reviewer"))
     owner = row["owner"] or DEFAULT_OWNERS[row["issue_type"]]
+    evidence = _clean(row.get("evidence_reference"))
+    if reviewer and reviewer.casefold() == owner.casefold():
+        raise ValidationError(row_number, "retest_reviewer", "remediation owner cannot independently certify their own remediation")
     if outcome:
         if not reviewer:
             raise ValidationError(row_number, "retest_reviewer", "required when retest_outcome is recorded")
-        if reviewer.casefold() == owner.casefold():
-            raise ValidationError(row_number, "retest_reviewer", "remediation owner cannot independently certify their own remediation")
         if not retest_date:
             raise ValidationError(row_number, "retest_date", "required when retest_outcome is recorded")
-        if outcome == "pass" and not _clean(row.get("evidence_reference")):
+        if outcome == "pass" and not evidence:
             raise ValidationError(row_number, "evidence_reference", "required before a passing retest can close a finding")
+        expected = "closed" if outcome == "pass" else "reopened"
+        if explicit_lifecycle and explicit_lifecycle != expected:
+            raise ValidationError(row_number, "lifecycle_status",
+                f"contradicts retest_outcome {outcome!r}; a recorded retest outcome means the lifecycle is {expected!r}")
+        lifecycle = expected
     if lifecycle == "closed" and outcome != "pass":
         raise ValidationError(row_number, "retest_outcome", "a finding can close only after an independent retest passes")
-    if outcome == "pass":
-        lifecycle = "closed"
-    elif outcome == "fail":
-        lifecycle = "reopened"
-    elif not lifecycle:
+    if status == "closed" and lifecycle != "closed":
+        raise ValidationError(row_number, "status",
+            "control test status Closed does not close a finding; record evidence, an independent "
+            "retest_reviewer, retest_date and a passing retest_outcome, or use the remediation lifecycle state")
+    if status == "reopened" and outcome == "pass":
+        raise ValidationError(row_number, "status", "contradicts a passing retest outcome, which closes the finding")
+    if lifecycle in ("evidence_submitted", "independent_retest") and not evidence:
+        raise ValidationError(row_number, "evidence_reference",
+            f"required when lifecycle_status is {lifecycle!r}")
+    if lifecycle == "independent_retest" and not reviewer:
+        raise ValidationError(row_number, "retest_reviewer", "required when lifecycle_status is 'independent_retest'")
+    if retest_date and not outcome and lifecycle not in ("independent_retest",):
+        raise ValidationError(row_number, "retest_outcome",
+            "required when retest_date is recorded, unless the retest is still in progress")
+    if not lifecycle:
         lifecycle = "reopened" if status == "reopened" else "open"
     row.update(owner=owner, owner_source="provided" if _clean(raw.get("owner")) else "suggested",
-               lifecycle_status=lifecycle, evidence_reference=_clean(row.get("evidence_reference")),
+               control_test_status=status,
+               lifecycle_status=lifecycle, evidence_reference=evidence,
                retest_reviewer=reviewer, retest_date=retest_date, retest_outcome=outcome)
     return row
 
-def advance_lifecycle(plan, action, actor, evidence_reference="", retest_outcome="", retest_date=""):
-    """Return an updated copy after one auditable lifecycle transition."""
+def _event_timestamp(value):
+    text = _clean(value)
+    if not text:
+        return datetime.now(timezone.utc).isoformat()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValidationError(0, "timestamp", f"invalid timestamp {text!r}; use ISO 8601") from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
+
+def lifecycle_event(finding_id, actor, action, previous_state, new_state, outcome="", timestamp=""):
+    """One lifecycle event record. Local JSONL events are traceability aids,
+    not an immutable or tamper-proof audit log."""
+    event = {"finding_id": _clean(finding_id), "actor": _clean(actor),
+             "timestamp": _event_timestamp(timestamp), "action": _clean(action).lower().replace(" ", "_"),
+             "previous_state": _clean(previous_state).lower(), "new_state": _clean(new_state).lower(),
+             "outcome": _clean(outcome).lower() or None}
+    return _validate_event(event, 0)
+
+def _validate_event(event, line_number):
+    if not isinstance(event, dict):
+        raise ValidationError(line_number, "event", "event record must be a JSON object")
+    for field in ("finding_id", "actor", "timestamp", "action", "previous_state", "new_state"):
+        if not _clean(event.get(field)):
+            raise ValidationError(line_number, field, "required in lifecycle event record")
+    for field in ("previous_state", "new_state"):
+        if _clean(event[field]).lower() not in LIFECYCLE_STATES:
+            raise ValidationError(line_number, field,
+                f"unknown lifecycle state {event[field]!r}; allowed: {', '.join(LIFECYCLE_STATES)}")
+    outcome = event.get("outcome")
+    if outcome is not None and _clean(outcome).lower() not in ("pass", "fail"):
+        raise ValidationError(line_number, "outcome", "allowed values are pass, fail, or null")
+    return {"finding_id": _clean(event["finding_id"]), "actor": _clean(event["actor"]),
+            "timestamp": _event_timestamp(event["timestamp"]),
+            "action": _clean(event["action"]).lower().replace(" ", "_"),
+            "previous_state": _clean(event["previous_state"]).lower(),
+            "new_state": _clean(event["new_state"]).lower(),
+            "outcome": _clean(outcome).lower() or None}
+
+def record_lifecycle_event(path, event):
+    """Append one validated lifecycle event as JSON Lines; returns the event."""
+    checked = _validate_event(event, 0)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(checked, sort_keys=True) + "\n")
+    return checked
+
+def load_lifecycle_events(path):
+    if not os.path.exists(path):
+        return []
+    events = []
+    with open(path, encoding="utf-8") as f:
+        for line_number, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                raise ValidationError(line_number, "event_history", "invalid JSON in lifecycle event file") from None
+            events.append(_validate_event(record, line_number))
+    return events
+
+def advance_lifecycle(plan, action, actor, evidence_reference="", retest_outcome="", retest_date="", timestamp=""):
+    """Return an updated copy after one auditable lifecycle transition.
+    The copy carries last_event, a lifecycle event record that callers can
+    append with record_lifecycle_event."""
     actor = _clean(actor)
     if not actor:
         raise ValidationError(0, "actor", "actor is required")
@@ -180,6 +273,10 @@ def advance_lifecycle(plan, action, actor, evidence_reference="", retest_outcome
     elif action == "complete_retest" and state == "independent_retest":
         if actor.casefold() == _clean(updated.get("owner")).casefold():
             raise ValidationError(0, "retest_reviewer", "remediation owner cannot independently certify their own remediation")
+        recorded_reviewer = _clean(updated.get("retest_reviewer"))
+        if recorded_reviewer and actor.casefold() != recorded_reviewer.casefold():
+            raise ValidationError(0, "retest_reviewer",
+                f"retest was begun by {recorded_reviewer!r}; that reviewer must complete it")
         outcome = _clean(retest_outcome).lower()
         if outcome not in ("pass", "fail"):
             raise ValidationError(0, "retest_outcome", "allowed values are pass or fail")
@@ -193,6 +290,10 @@ def advance_lifecycle(plan, action, actor, evidence_reference="", retest_outcome
                        retest_reviewer=actor, retest_date=when, retest_outcome=outcome)
     else:
         raise ValidationError(0, "lifecycle_status", f"action {action!r} is not allowed from state {state!r}")
+    updated["last_event"] = lifecycle_event(
+        updated.get("finding_id", ""), actor, action, state, updated["lifecycle_status"],
+        outcome=updated.get("retest_outcome", "") if action == "complete_retest" else "",
+        timestamp=timestamp)
     return updated
 
 def load_rows(path):
@@ -201,6 +302,8 @@ def load_rows(path):
         if not reader.fieldnames:
             raise ValidationError(1, "header", "CSV is empty; a header row is required")
         headers = [_clean(h) for h in reader.fieldnames]
+        if len(set(headers)) != len(headers):
+            raise ValidationError(1, "header", "duplicate column names in header row")
         for column in REQUIRED_COLUMNS:
             if column not in headers:
                 raise ValidationError(1, column, "missing required column")
@@ -217,7 +320,14 @@ def build_plans(rows, as_of, sla_days=None):
             raise ValidationError(row_number, "finding_id",
                 f"duplicate finding_id {r['finding_id']!r}; first seen on row {seen_ids[key]}")
         seen_ids[key] = row_number
-        if r["status"] in ("pass", "closed") or r["lifecycle_status"] == "closed":
+        if date.fromisoformat(r["detected_date"]) > as_of:
+            raise ValidationError(row_number, "detected_date", "detected_date must not be after the review date")
+        if r["retest_date"] and date.fromisoformat(r["retest_date"]) > as_of:
+            raise ValidationError(row_number, "retest_date", "retest_date must not be after the review date")
+        # Only a validated closure leaves the open plans. A Pass or Closed
+        # control test status alone never excludes a finding, and a failed
+        # retest reopens it even if the control test status says Pass.
+        if r["lifecycle_status"] == "closed":
             continue
         objective, risk, steps, retest, evidence = RULES[r["issue_type"]]
         detected = date.fromisoformat(r["detected_date"])
@@ -232,7 +342,8 @@ def build_plans(rows, as_of, sla_days=None):
           "due_date": due.isoformat(), "overdue": overdue, "due_today": as_of == due,
           "days_remaining": (due - as_of).days, "repeat_count": repeat, "escalation": escalation,
           "evidence_required": evidence, "evidence_reference": r["evidence_reference"],
-          "retest": retest, "lifecycle_status": r["lifecycle_status"],
+          "retest": retest, "control_test_status": r["control_test_status"],
+          "lifecycle_status": r["lifecycle_status"],
           "remediation_status": r["lifecycle_status"],
           "retest_status": r["retest_outcome"] or ("in_progress" if r["lifecycle_status"] == "independent_retest" else "not_started"),
           "retest_reviewer": r["retest_reviewer"], "retest_date": r["retest_date"],
@@ -270,7 +381,9 @@ def dashboard_summary(plans, as_of=None):
     }
 
 def record_history(path, plans, as_of):
-    """Append one dashboard snapshot as JSON Lines; returns the snapshot."""
+    """Append one CLI dashboard trend snapshot as JSON Lines; returns it.
+    Snapshots show counts over time. They are not a lifecycle event history
+    and neither file is immutable or tamper-proof."""
     snapshot = dashboard_summary(plans, as_of)
     snapshot["finding_ids"] = [p["finding_id"] for p in plans]
     with open(path, "a", encoding="utf-8") as f:
@@ -287,14 +400,22 @@ def load_history(path):
             if not line:
                 continue
             try:
-                snapshots.append(json.loads(line))
+                record = json.loads(line)
             except json.JSONDecodeError:
                 raise ValidationError(line_number, "history", "invalid JSON in history file") from None
+            if not isinstance(record, dict):
+                raise ValidationError(line_number, "history", "dashboard snapshot must be a JSON object")
+            for field in ("open_findings", "overdue"):
+                value = record.get(field)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValidationError(line_number, field,
+                        "dashboard snapshot field must be a non-negative whole number")
+            snapshots.append(record)
     return snapshots
 
 def render_dashboard(plans, as_of=None, history=None):
     d = dashboard_summary(plans, as_of)
-    lines = [f"Remediation dashboard (synthetic data) as of {d['as_of'] or 'review date'}",
+    lines = [f"Remediation CLI dashboard (synthetic data) as of {d['as_of'] or 'review date'}",
              f"Open findings: {d['open_findings']} | overdue: {d['overdue']} | due today: {d['due_today']} | "
              f"escalated to leadership: {d['escalated_to_leadership']}",
              f"Severity: {d['by_severity']}",
@@ -303,7 +424,7 @@ def render_dashboard(plans, as_of=None, history=None):
              f"Evidence submitted: {d['evidence_submitted']} | evidence missing: {d['evidence_missing']}",
              f"Retest in progress: {d['retest_in_progress']} | reopened after failed retest: {d['retest_failed_reopened']}"]
     if history:
-        lines.append(f"History snapshots recorded: {len(history)} | "
+        lines.append(f"Dashboard trend snapshots recorded: {len(history)} | "
                      f"open findings trend: {[h.get('open_findings') for h in history]} | "
                      f"overdue trend: {[h.get('overdue') for h in history]}")
     return "\n".join(lines)
@@ -323,9 +444,11 @@ def main(argv=None):
     p.add_argument("csv_path", nargs="?", default="sample_data.csv")
     p.add_argument("--as-of", default="2026-12-28", help="review date, YYYY-MM-DD")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--dashboard", action="store_true", help="print aging, evidence, retest and overdue dashboard")
+    p.add_argument("--dashboard", action="store_true", help="print aging, evidence, retest and overdue CLI dashboard")
     p.add_argument("--record-history", metavar="PATH",
-                   help="append a dashboard snapshot to a JSON Lines history file and show the trend")
+                   help="append a CLI dashboard trend snapshot to a JSON Lines file and show the trend")
+    p.add_argument("--event-history", metavar="PATH",
+                   help="validate and show a lifecycle event JSON Lines file, separate from dashboard snapshots")
     p.add_argument("--sla", action="append", default=[], metavar="SEVERITY=DAYS",
                    help="override an illustrative SLA, for example --sla Critical=5")
     a = p.parse_args(argv)
@@ -348,18 +471,28 @@ def main(argv=None):
         print(f"Error: file not found: {a.csv_path}", file=sys.stderr)
         return 2
     history = []
-    if a.record_history:
-        try:
+    events = []
+    try:
+        if a.record_history:
             record_history(a.record_history, plans, as_of)
             history = load_history(a.record_history)
-        except (OSError, ValidationError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 2
+        if a.event_history:
+            events = load_lifecycle_events(a.event_history)
+    except (OSError, ValidationError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     if a.json:
-        payload = {"dashboard": dashboard_summary(plans, as_of), "plans": plans} if (a.dashboard or a.record_history) else plans
+        if a.dashboard or a.record_history or a.event_history:
+            payload = {"dashboard": dashboard_summary(plans, as_of), "plans": plans,
+                       "lifecycle_events": events}
+        else:
+            payload = plans
         print(json.dumps(payload, indent=2))
-    elif a.dashboard or a.record_history:
+    elif a.dashboard or a.record_history or a.event_history:
         print(render_dashboard(plans, as_of, history))
+        if a.event_history:
+            print(f"Lifecycle events recorded: {len(events)} "
+                  f"(local JSONL traceability only, not tamper-proof)")
         print()
         print(render(plans))
     else:

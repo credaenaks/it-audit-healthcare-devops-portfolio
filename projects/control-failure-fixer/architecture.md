@@ -10,8 +10,15 @@ flowchart LR
   F --> G[Independent retest]
   G -->|pass| H[Close finding]
   G -->|fail| I[Reopen and escalate]
+  E --> J[Lifecycle event record]
+  F --> J
+  G --> J
+  D --> K[CLI dashboard summary]
+  K --> L[Dashboard trend snapshots]
 ```
 
-Audit alignment: control objective, risk, solution, owner, evidence, independent retest. The remediation owner cannot certify their own remediation. A finding closes only after evidence is submitted and an independent retest passes. SLA defaults are illustrative and configurable.
+Audit alignment: control objective, risk, solution, owner, evidence, independent retest. The remediation owner cannot certify their own remediation, and suggested owners are never IT Audit, so audit stays the independent reviewer.
 
-Dashboard and history: dashboard_summary aggregates aging, evidence, retest and overdue counts; record_history appends JSON Lines snapshots; load_history validates them. Duplicate finding_id values are rejected during validation.
+Control test status and remediation status are separate. The CSV `status` is the original control test result; `lifecycle_status` is the remediation state. A finding closes only after evidence is submitted and an independent retest passes with reviewer and date recorded. A Pass or Closed control test status alone never removes a finding, a failed retest reopens it, and contradictory status, lifecycle, and outcome combinations are rejected. SLA defaults are illustrative and configurable.
+
+History has two separate parts. Dashboard trend snapshots (`record_history`, `load_history`) store CLI dashboard counts over time. Lifecycle events (`advance_lifecycle` returns `last_event`; `record_lifecycle_event` and `load_lifecycle_events` append and validate them) store finding ID, actor, timestamp, action, previous state, new state, and outcome for each transition. Both are local JSONL files for traceability in this demonstration. Neither is immutable or tamper-proof. Duplicate finding_id values are rejected during validation.
