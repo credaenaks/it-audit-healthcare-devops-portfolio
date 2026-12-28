@@ -1,5 +1,5 @@
 [project]
-name = "control-failure-fixer"
+name = "controlresolve"
 version = "0.2.0"
 description = "Independent IT control remediation demonstration built with synthetic data"
 requires-python = ">=3.10"
